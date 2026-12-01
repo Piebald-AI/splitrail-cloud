@@ -201,82 +201,26 @@ export async function POST(request: NextRequest) {
       }
     );
 
+    // Upserting an existing row locks it, even when the update is skipped.
+    // Sorting by hash makes every upload lock rows in the same order, so two
+    // overlapping uploads queue behind each other instead of deadlocking.
+    messagesForDb.sort((a, b) =>
+      (a.globalHash as string) < (b.globalHash as string) ? -1 : 1
+    );
+
     mark("prepared");
 
-    // Check how many of these messages already exist in the database.
-    // This lets us detect users repeatedly uploading the same data.
-    const incomingHashes = messagesForDb.map((m) => m.globalHash as string);
-    const existingMessages = await db.messageStats.findMany({
-      where: { globalHash: { in: incomingHashes } },
-      select: { globalHash: true },
-    });
-    const duplicateCount = existingMessages.length;
-    const existingHashSet = new Set(
-      existingMessages.map((message) => message.globalHash)
-    );
-    const newMessagesForDb = messagesForDb.filter(
-      (message) => !existingHashSet.has(message.globalHash as string)
-    );
-
-    if (duplicateCount > 0) {
-      console.warn("upload-stats: duplicate messages detected", {
-        userId: user.id,
-        userName: user.displayName ?? user.username ?? user.email ?? "unknown",
-        totalInRequest: messagesForDb.length,
-        duplicates: duplicateCount,
-        newMessages: messagesForDb.length - duplicateCount,
-        duplicatePercent: Math.round(
-          (duplicateCount / messagesForDb.length) * 100
-        ),
-      });
-    }
-
-    mark("duplicateCheck");
-
-    const newMessageCount = newMessagesForDb.length;
-
-    // Duplicate-only uploads do not change source data or require a refresh.
-    if (newMessageCount === 0) {
-      if (timingEnabled()) {
-        const endMs = nowMs();
-        const totalMs = Math.round(endMs - startMs);
-        const preparedMs = marks.prepared
-          ? Math.round(marks.prepared - startMs)
-          : null;
-        const duplicateCheckMs = marks.duplicateCheck
-          ? Math.round(marks.duplicateCheck - (marks.prepared ?? startMs))
-          : null;
-
-        console.info("upload-stats timings", {
-          messages: dedupedBody.length,
-          duplicates: duplicateCount,
-          affectedBuckets: 0,
-          preparedMs,
-          duplicateCheckMs,
-          upsertedMs: 0,
-          recalculatedMs: 0,
-          totalMs,
-          skippedReason: "all-duplicates",
-        });
-      }
-
-      return NextResponse.json({
-        success: true,
-      });
-    }
-
-    // Save source messages atomically. Database triggers mark summaries dirty.
-    // Chunking avoids oversized SQL without aggregating historical messages.
+    // Save source messages atomically. Messages seen before are overwritten,
+    // so re-uploading after a CLI pricing fix corrects their cost; unchanged
+    // rows are skipped (see bulkUpsertMessageStatsSql). Database triggers mark
+    // summaries dirty. Chunking avoids oversized SQL.
+    let changedRows = 0;
     await db.$transaction(
       async (tx) => {
         const BULK_UPSERT_BATCH_SIZE = 500;
-        for (
-          let i = 0;
-          i < newMessagesForDb.length;
-          i += BULK_UPSERT_BATCH_SIZE
-        ) {
-          const batch = newMessagesForDb.slice(i, i + BULK_UPSERT_BATCH_SIZE);
-          await tx.$executeRaw(bulkUpsertMessageStatsSql(batch));
+        for (let i = 0; i < messagesForDb.length; i += BULK_UPSERT_BATCH_SIZE) {
+          const batch = messagesForDb.slice(i, i + BULK_UPSERT_BATCH_SIZE);
+          changedRows += await tx.$executeRaw(bulkUpsertMessageStatsSql(batch));
         }
 
         mark("upserted");
@@ -298,20 +242,14 @@ export async function POST(request: NextRequest) {
       const preparedMs = marks.prepared
         ? Math.round(marks.prepared - startMs)
         : null;
-      const duplicateCheckMs = marks.duplicateCheck
-        ? Math.round(marks.duplicateCheck - (marks.prepared ?? startMs))
-        : null;
       const upsertedMs = marks.upserted
-        ? Math.round(
-            marks.upserted - (marks.duplicateCheck ?? marks.prepared ?? startMs)
-          )
+        ? Math.round(marks.upserted - (marks.prepared ?? startMs))
         : null;
 
       console.info("upload-stats timings", {
         messages: dedupedBody.length,
-        duplicates: duplicateCount,
+        changedRows,
         preparedMs,
-        duplicateCheckMs,
         upsertedMs,
         totalMs,
       });
