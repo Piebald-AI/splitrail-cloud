@@ -201,6 +201,13 @@ export async function POST(request: NextRequest) {
       }
     );
 
+    // Upserting an existing row locks it, even when the update is skipped.
+    // Sorting by hash makes every upload lock rows in the same order, so two
+    // overlapping uploads queue behind each other instead of deadlocking.
+    messagesForDb.sort((a, b) =>
+      (a.globalHash as string) < (b.globalHash as string) ? -1 : 1
+    );
+
     mark("prepared");
 
     // Save source messages atomically. Messages seen before are overwritten,
