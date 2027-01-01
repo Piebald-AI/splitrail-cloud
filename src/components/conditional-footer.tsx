@@ -15,7 +15,7 @@ export function ConditionalFooter() {
           <Image src="/piebald.svg" alt="Piebald" width={24} height={24} />
           <span className="font-bold text-foreground">Piebald</span>
         </Link>
-        <span>&nbsp;&bull; © 2025 Piebald, LLC.</span>
+        <span>&nbsp;&bull; © 2027 Piebald, LLC.</span>
       </p>
       <div className="text-muted-foreground flex flex-row gap-1.5 items-center">
         <svg
